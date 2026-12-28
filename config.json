@@ -1,0 +1,61 @@
+{
+
+    "db": "sensor.db",
+    "ws_port": "COM5",
+    "cs_port": "COM6",
+    "interval": 5,
+
+    "timeout": 2000,
+
+    "channel_list": {
+        "channel": [
+            {
+                "name": "tmp",
+                "avail": true,
+                "code": 4100,
+                "unit": "°C"
+            },
+            {
+                "name": "rel humidity",
+
+                "avail": true,
+                "code": 200,
+                "unit": "%"
+            },
+            {
+                "name": "rel air pressure",
+                "avail": true,
+                "code": 305,
+                "unit": "hPa"
+            },
+            {
+                "name": "air density",
+                "avail": true,
+                "code": 310,
+                "unit": "kg/m³"
+            },
+            {
+                "name": "precipitation quantity absol",
+                "avail": true,
+                "code": 600,
+                "unit": "l/m"
+            },
+
+            {
+                "name": "pct_type",
+                "avail": true,
+                "code": 700,
+                "unit": ""
+            },
+            {
+                "name": "pct_intensity",
+                "avail": true,
+                "code": 820,
+                "unit": "mm/h"
+            }
+        ]
+
+    }
+
+
+}
