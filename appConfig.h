@@ -10,7 +10,6 @@ struct AppConfig
     QString databasePath;
     QString wsPort;
     QString csPort;
-    int intervalMs;
     int timeoutMs;
     std::vector<Channel> channels;
 

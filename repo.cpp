@@ -3,8 +3,8 @@
 #include <stdexcept>
 #include <sqlite3.h>
 
-DB::DB(const std::string& path, int syncWindowMs)
-    : db(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, 200), windowMs(syncWindowMs)
+DB::DB(const std::string& path)
+    : db(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, 200)
 {
     db.exec("PRAGMA foreign_keys = ON;");
     db.exec("CREATE TABLE IF NOT EXISTS cs_sensor("
@@ -30,38 +30,26 @@ DB::DB(const std::string& path, int syncWindowMs)
 
     // Session-only export index. SQLite can spill it to disk during long runs.
     db.exec("PRAGMA temp_store = FILE");
-    db.exec("CREATE TEMP TABLE samples(id INTEGER PRIMARY KEY, tick INTEGER, cs INTEGER UNIQUE, "
+    db.exec("CREATE TEMP TABLE samples(cs INTEGER PRIMARY KEY, "
             "first_ws INTEGER, last_ws INTEGER, ws_time TEXT)");
-    db.exec("CREATE INDEX temp.wait_cs ON samples(tick) WHERE cs IS NULL");
-    db.exec("CREATE INDEX temp.wait_ws ON samples(tick) WHERE first_ws IS NULL");
-}
-
-DB::Id DB::match(const char* sql, Id tick)
-{
-    SQLite::Statement query(db, sql);
-    query.bind(1, tick - windowMs);
-    query.bind(2, tick + windowMs);
-    query.bind(3, tick);
-    return query.executeStep() ? query.getColumn(0).getInt64() : 0;
 }
 
 std::optional<DB::ExportRow> DB::nextRow(Id& cursor)
 {
-    SQLite::Statement query(db, "SELECT id,cs,first_ws,last_ws,ws_time FROM samples "
-                                "WHERE id > ? ORDER BY id LIMIT 1");
+    SQLite::Statement query(db, "SELECT cs,first_ws,last_ws,ws_time FROM samples "
+                                "WHERE cs > ? ORDER BY cs LIMIT 1");
     query.bind(1, cursor);
     if (!query.executeStep()) return std::nullopt;
     cursor = query.getColumn(0).getInt64();
-    ExportRow row;
-    if (!query.isColumnNull(1)) row.csId = query.getColumn(1).getInt64();
-    if (!query.isColumnNull(2)) {
-        row.wsBatch = WSBatch{query.getColumn(2).getInt64(), query.getColumn(3).getInt64()};
-        row.wsDatetime = query.getColumn(4).getText();
+    ExportRow row{cursor, std::nullopt, {}};
+    if (!query.isColumnNull(1)) {
+        row.wsBatch = WSBatch{query.getColumn(1).getInt64(), query.getColumn(2).getInt64()};
+        row.wsDatetime = query.getColumn(3).getText();
     }
     return row;
 }
 
-DB::Id DB::saveCSData(const CSData& data, Id tick)
+DB::Id DB::saveCSData(const CSData& data)
 {
     SQLite::Transaction transaction(db);
     SQLite::Statement query(db, "INSERT INTO cs_sensor "
@@ -77,43 +65,25 @@ DB::Id DB::saveCSData(const CSData& data, Id tick)
     query.bind(7, data.temperature);
     query.exec();
     const Id id = db.getLastInsertRowid();
-    const Id pending = match("SELECT id FROM samples WHERE cs IS NULL AND tick BETWEEN ? AND ? "
-                             "ORDER BY abs(tick - ?),id DESC LIMIT 1", tick);
-    if (pending) {
-        SQLite::Statement link(db, "UPDATE ws_sensor SET cs_id=? WHERE rowid BETWEEN "
-                                   "(SELECT first_ws FROM samples WHERE id=?2) AND "
-                                   "(SELECT last_ws FROM samples WHERE id=?2)");
-        link.bind(1, id);
-        link.bind(2, pending);
-        link.exec();
-    }
-    SQLite::Statement sample(db, pending ? "UPDATE samples SET cs=? WHERE id=?" :
-                                           "INSERT INTO samples(cs,tick) VALUES(?,?)");
+    SQLite::Statement sample(db, "INSERT INTO samples(cs) VALUES(?)");
     sample.bind(1, id);
-    sample.bind(2, pending ? pending : tick);
     sample.exec();
     transaction.commit();
     return id;
 }
 
-DB::WSBatch DB::saveWSData(const std::vector<WSData>& data, const std::string& datetime, Id tick)
+DB::WSBatch DB::saveWSData(const std::vector<WSData>& data, const std::string& datetime, Id csId)
 {
     if (data.empty()) {
         throw std::invalid_argument("Cannot save an empty WS batch");
     }
 
     SQLite::Transaction transaction(db);
-    const Id csId = match("SELECT cs FROM samples WHERE first_ws IS NULL AND tick BETWEEN ? AND ? "
-                          "ORDER BY abs(tick - ?),id DESC LIMIT 1", tick);
     SQLite::Statement query(db, "INSERT INTO ws_sensor (cs_id, name, value, unit, datetime) "
                                 "VALUES (?, ?, ?, ?, ?)");
     query.bind(5, datetime.c_str());
 
-    if (csId) {
-        query.bind(1, csId);
-    } else {
-        query.bind(1);
-    }
+    query.bind(1, csId);
 
     // SQLite holds the write lock for the batch, so other connections cannot insert between its rows.
     WSBatch batch{};
@@ -130,14 +100,15 @@ DB::WSBatch DB::saveWSData(const std::vector<WSData>& data, const std::string& d
         query.reset();
     }
 
-    SQLite::Statement sample(db, csId ?
-        "UPDATE samples SET first_ws=?,last_ws=?,ws_time=? WHERE cs=?" :
-        "INSERT INTO samples(first_ws,last_ws,ws_time,tick) VALUES(?,?,?,?)");
+    SQLite::Statement sample(db, "UPDATE samples SET first_ws=?,last_ws=?,ws_time=? "
+                                 "WHERE cs=? AND first_ws IS NULL");
     sample.bind(1, batch.firstRow);
     sample.bind(2, batch.lastRow);
     sample.bind(3, datetime.c_str());
-    sample.bind(4, csId ? csId : tick);
-    sample.exec();
+    sample.bind(4, csId);
+    if (sample.exec() != 1) {
+        throw std::runtime_error("Missing or already paired CS sample");
+    }
     transaction.commit();
     return batch;
 }

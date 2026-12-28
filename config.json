@@ -3,7 +3,6 @@
     "db": "sensor.db",
     "ws_port": "COM5",
     "cs_port": "COM6",
-    "interval": 5,
 
     "timeout": 2000,
 

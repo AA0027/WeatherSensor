@@ -326,7 +326,7 @@ void writeCSVLine(QSaveFile& file, const std::string& line)
 }
 
 WeatherSensor::WeatherSensor(QObject* parent)
-    : QObject(parent), wsPort(this), csPort(this), wsTimer(this),
+    : QObject(parent), wsPort(this), csPort(this), wsRecoveryTimer(this),
       wsResponseTimer(this), csIdleTimer(this), logTimer(this)
 {
     logTimer.setSingleShot(true);
@@ -341,12 +341,12 @@ WeatherSensor::WeatherSensor(QObject* parent)
         handlePortError(csPort, error);
     }, Qt::QueuedConnection);
 
-    connect(&wsTimer, &QTimer::timeout, this, &WeatherSensor::requestWS);
     wsResponseTimer.setSingleShot(true);
-    connect(&wsResponseTimer, &QTimer::timeout, this, [this] {
-        wsBuffer.clear();
-        report(tr("WS response timed out."));
-    });
+    wsResponseTimer.setTimerType(Qt::PreciseTimer);
+    connect(&wsResponseTimer, &QTimer::timeout, this, &WeatherSensor::onWSTimeout);
+    wsRecoveryTimer.setSingleShot(true);
+    wsRecoveryTimer.setTimerType(Qt::PreciseTimer);
+    connect(&wsRecoveryTimer, &QTimer::timeout, this, &WeatherSensor::requestWS);
 
     csIdleTimer.setSingleShot(true);
     connect(&csIdleTimer, &QTimer::timeout, this, [this] {
@@ -388,18 +388,17 @@ void WeatherSensor::start()
         wsRequest = makeWSRequest(config.channels);
         openPort(wsPort, config.wsPort, 19200);
         openPort(csPort, config.csPort, 38400);
-        db = std::make_unique<DB>(config.databasePath.toStdString(), config.timeoutMs);
-        clock.start();
+        db = std::make_unique<DB>(config.databasePath.toStdString());
+        resetWS();
         channels = config.channels;
 
         wsResponseTimer.setInterval(config.timeoutMs);
+        wsRecoveryTimer.setInterval(config.timeoutMs);
         csIdleTimer.setInterval(config.timeoutMs);
         running = true;
         emit runningChanged(true);
         report(tr("Reading WS on %1 and CS on %2. DB: %3")
                          .arg(config.wsPort, config.csPort, config.databasePath));
-        wsTimer.start(config.intervalMs);
-        requestWS();
     } catch (const std::exception& error) {
         if (wsPort.isOpen()) {
             wsPort.close();
@@ -415,12 +414,11 @@ void WeatherSensor::start()
 void WeatherSensor::stop()
 {
     if (running) {
+        running = false; // Drain buffered frames without starting another request.
         if (wsPort.isOpen()) readWS();
         if (csPort.isOpen()) readCS();
         flushCSBuffer(false);
-        running = false;
-        wsTimer.stop();
-        wsResponseTimer.stop();
+        resetWS();
         csIdleTimer.stop();
         if (wsPort.isOpen()) {
             wsPort.close();
@@ -455,9 +453,7 @@ void WeatherSensor::handlePortError(QSerialPort& port, QSerialPort::SerialPortEr
     report(tr("%1: %2").arg(port.portName(), port.errorString()));
     port.close();
     if (&port == &wsPort) {
-        wsTimer.stop();
-        wsResponseTimer.stop();
-        wsBuffer.clear();
+        resetWS();
     } else {
         csIdleTimer.stop();
         flushCSBuffer(false);
@@ -469,15 +465,46 @@ void WeatherSensor::handlePortError(QSerialPort& port, QSerialPort::SerialPortEr
     }
 }
 
+void WeatherSensor::resetWS()
+{
+    wsResponseTimer.stop();
+    wsRecoveryTimer.stop();
+    wsBuffer.clear();
+    activeCS.reset();
+    requestCursor = 0;
+}
+
+void WeatherSensor::onWSTimeout()
+{
+    if (!activeCS) return;
+    report(tr("WS timeout for CS %1.").arg(static_cast<qlonglong>(*activeCS)));
+    wsResponseTimer.stop();
+    activeCS.reset();
+    wsBuffer.clear();
+    // The device does not echo our database ID. Discard late bytes until the line is quiet.
+    wsRecoveryTimer.start();
+}
+
 void WeatherSensor::requestWS()
 {
-    if (!running || !wsPort.isOpen() || wsResponseTimer.isActive()) {
+    if (!running || !wsOutput->isOpen() || activeCS || wsRecoveryTimer.isActive()) return;
+
+    // Reuse the session export index as a FIFO, without retaining a growing RAM queue.
+    try {
+        if (!db->nextRow(requestCursor)) return;
+    } catch (const std::exception& error) {
+        report(tr("CS request queue failed: %1").arg(QString::fromUtf8(error.what())));
         return;
     }
-    if (wsPort.write(wsRequest) != wsRequest.size()) {
-        report(tr("WS request write failed: %1").arg(wsPort.errorString()));
+    wsBuffer.clear();
+    if (wsPort.isOpen()) wsPort.readAll(); // Unsolicited bytes predate this request.
+    if (wsOutput->write(wsRequest) != wsRequest.size()) {
+        report(tr("WS request for CS %1 failed: %2")
+                   .arg(static_cast<qlonglong>(requestCursor)).arg(wsOutput->errorString()));
+        wsRecoveryTimer.start();
         return;
     }
+    activeCS = requestCursor;
     wsResponseTimer.start();
 }
 
@@ -488,6 +515,11 @@ void WeatherSensor::readWS()
 
 void WeatherSensor::consumeWS(const QByteArray& received)
 {
+    if (received.isEmpty()) return;
+    if (!activeCS) {
+        if (wsRecoveryTimer.isActive()) wsRecoveryTimer.start();
+        return;
+    }
     wsBuffer += received;
     while (true) {
         const auto start = wsBuffer.indexOf(SOH);
@@ -514,20 +546,30 @@ void WeatherSensor::consumeWS(const QByteArray& received)
             continue;
         }
 
+        // Ignore request echoes and unrelated commands. Only one response can
+        // belong to this request, even when readyRead contains several frames.
+        if (wsBuffer.at(8) != '\x2f' || wsBuffer.left(frameSize) == wsRequest) {
+            wsBuffer.remove(0, frameSize);
+            continue;
+        }
+        const DB::Id csId = *activeCS;
+        activeCS.reset();
         wsResponseTimer.stop();
         try {
-            processWSFrame(reinterpret_cast<const uint8_t*>(wsBuffer.constData()));
+            processWSFrame(reinterpret_cast<const uint8_t*>(wsBuffer.constData()), csId);
         } catch (const std::exception& error) {
-            report(tr("WS frame failed: %1").arg(QString::fromUtf8(error.what())));
+            report(tr("WS frame for CS %1 failed: %2")
+                       .arg(static_cast<qlonglong>(csId)).arg(QString::fromUtf8(error.what())));
         }
-        wsBuffer.remove(0, frameSize);
+        wsBuffer.clear();
+        requestWS();
+        return;
     }
 }
 
-void WeatherSensor::processWSFrame(const uint8_t* data)
+void WeatherSensor::processWSFrame(const uint8_t* data, DB::Id csId)
 {
     const auto datetime = timestamp();
-    const auto tick = clock.elapsed();
     if (data[10] != 0) {
         throw std::runtime_error("Unexpected response status");
     }
@@ -576,7 +618,7 @@ void WeatherSensor::processWSFrame(const uint8_t* data)
         values << QString::fromStdString(row.name + "=" + row.value + " " + row.unit).trimmed();
     }
     report(datetime + " WS  " + values.join(" | "));
-    db->saveWSData(rows, datetime.toStdString(), tick);
+    db->saveWSData(rows, datetime.toStdString(), csId);
     hasSamples = true;
 }
 
@@ -589,7 +631,6 @@ void WeatherSensor::consumeCS(const QByteArray& received)
 {
     if (received.isEmpty()) return;
     csTime = timestamp();
-    csTick = clock.elapsed();
     for (char ch : received) {
         if (ch == '\n' || ch == '\r' || ch == STX || ch == ETX) {
             flushCSBuffer(false);
@@ -647,8 +688,9 @@ void WeatherSensor::flushCSBuffer(bool endedByIdle)
             " | intensity=" + std::to_string(row->intensity) + " | SYNOP=" + row->synopCode +
             " | temperature=") + QString::number(row->temperature) + QStringLiteral(" \u00b0C"));
         try {
-            db->saveCSData(*row, csTick);
+            db->saveCSData(*row);
             hasSamples = true;
+            requestWS();
         } catch (const std::exception& error) {
             report(tr("CS save failed: %1").arg(QString::fromUtf8(error.what())));
         }
@@ -678,19 +720,11 @@ void WeatherSensor::saveCSV()
     DB::Id cursor = 0;
     while (const auto item = db->nextRow(cursor)) {
         const auto& record = *item;
-        std::string csDatetime;
-        std::string line;
-        if (record.csId) {
-            const CSData cs = db->getCSData(*record.csId);
-            csDatetime = cs.datetime;
-            const auto& datetime = record.wsDatetime.empty() ? cs.datetime : record.wsDatetime;
-            line = csvEscape(datetime) + "," + std::to_string(cs.visibility) + "," +
-                csvEscape(cs.unit) + "," + csvEscape(cs.particleCount) + "," +
-                std::to_string(cs.intensity) + "," + csvEscape(cs.synopCode) + "," +
-                std::to_string(cs.temperature);
-        } else {
-            line = csvEscape(record.wsDatetime) + ",,,,,,";
-        }
+        const CSData cs = db->getCSData(record.csId);
+        std::string line = csvEscape(cs.datetime) + "," + std::to_string(cs.visibility) + "," +
+            csvEscape(cs.unit) + "," + csvEscape(cs.particleCount) + "," +
+            std::to_string(cs.intensity) + "," + csvEscape(cs.synopCode) + "," +
+            std::to_string(cs.temperature);
 
         const auto wsRows = record.wsBatch ? db->getWSData(*record.wsBatch) : std::vector<WSData>{};
         for (const Channel& channel : channels) {
@@ -702,7 +736,7 @@ void WeatherSensor::saveCSV()
                 line += csvEscape(row->unit.empty() ? row->value : row->value + " " + row->unit);
             }
         }
-        writeCSVLine(file, line + "," + csvEscape(csDatetime) + "," + csvEscape(record.wsDatetime) + "\n");
+        writeCSVLine(file, line + "," + csvEscape(cs.datetime) + "," + csvEscape(record.wsDatetime) + "\n");
     }
 
     if (!file.commit()) {

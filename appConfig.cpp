@@ -7,7 +7,6 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
-#include <limits>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -31,14 +30,13 @@ AppConfig AppConfig::load()
     if (database.isEmpty() || wsPort.isEmpty() || csPort.isEmpty()) {
         throw std::runtime_error("db, ws_port and cs_port must be set in config.json");
     }
-    const auto interval = config.value("interval", 5);
     const auto timeout = config.value("timeout", 2000);
-    if (interval <= 0 || interval > std::numeric_limits<int>::max() / 1000 || timeout <= 0) {
-        throw std::runtime_error("Invalid interval (seconds) or timeout (milliseconds) in config.json");
+    if (timeout <= 0) {
+        throw std::runtime_error("Invalid timeout (milliseconds) in config.json");
     }
 
     AppConfig result{QFileInfo(path).absoluteDir().absoluteFilePath(database), wsPort, csPort,
-                     interval * 1000, timeout, {}};
+                     timeout, {}};
     const auto& channels = config.at("channel_list").at("channel");
     if (!channels.is_array()) {
         throw std::runtime_error("channel_list.channel must be an array");
