@@ -2,7 +2,9 @@
 
 #include <QMainWindow>
 
-#include "weatherSensor.h"
+#include <QThread>
+
+class WeatherSensor;
 
 class MainWindow : public QMainWindow
 {
@@ -11,5 +13,6 @@ public:
     ~MainWindow() override;
 
 private:
-    WeatherSensor sensor;
+    QThread worker;
+    WeatherSensor* sensor;
 };

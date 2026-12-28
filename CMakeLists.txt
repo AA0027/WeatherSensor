@@ -103,3 +103,13 @@ install(FILES config.json DESTINATION ${CMAKE_INSTALL_BINDIR})
 if(QT_VERSION_MAJOR EQUAL 6)
     qt_finalize_executable(WeatherSensor_Qt)
 endif()
+
+option(WEATHER_SENSOR_TESTS "Build sensor replay tests" OFF)
+if(WEATHER_SENSOR_TESTS)
+    enable_testing()
+    add_executable(sensor_test sensor_test.cpp weatherSensor.cpp repo.cpp appConfig.cpp)
+    target_include_directories(sensor_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(sensor_test PRIVATE Qt${QT_VERSION_MAJOR}::SerialPort
+                          ${SQLITECPP_LIBRARY} ${SQLITE3_LIBRARY})
+    add_test(NAME sensor_replay COMMAND sensor_test)
+endif()

@@ -4,6 +4,8 @@
 #include <QObject>
 #include <QSerialPort>
 #include <QTimer>
+#include <QElapsedTimer>
+#include <QStringList>
 
 #include <memory>
 #include <optional>
@@ -26,16 +28,14 @@ signals:
     void message(const QString& text);
 
 private:
-    struct CsvRow
-    {
-        std::optional<DB::Id> csId;
-        std::optional<DB::WSBatch> wsBatch;
-        std::string wsDatetime;
-    };
-
     void requestWS();
+    friend class SensorTest;
     void readWS();
+    void consumeWS(const QByteArray& received);
     void readCS();
+    void consumeCS(const QByteArray& received);
+    void report(const QString& text);
+    void flushMessages();
     void handlePortError(QSerialPort& port, QSerialPort::SerialPortError error);
     void processWSFrame(const std::uint8_t* data);
     void flushCSBuffer(bool endedByIdle);
@@ -51,8 +51,12 @@ private:
     QByteArray csBuffer;
     std::vector<Channel> channels;
     std::unique_ptr<DB> db;
-    std::vector<CsvRow> csvRows;
-    std::optional<std::size_t> latestCSRow;
+    QElapsedTimer clock;
+    QString csTime;
+    qint64 csTick = 0;
+    QTimer logTimer;
+    QStringList logLines;
+    bool hasSamples = false;
     bool running = false;
     bool discardCSFrame = false;
 };
